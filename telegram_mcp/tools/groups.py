@@ -746,6 +746,12 @@ async def delete_chat_photo(chat_id: Union[int, str], account: Optional[str] = N
         return log_and_format_error("delete_chat_photo", e, chat_id=chat_id)
 
 
+BASIC_GROUP_ADMIN_NOTE = (
+    "Note: basic groups only support full admin, so the requested rights were not applied. "
+    "Use upgrade_group_to_supergroup for granular admin rights."
+)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Promote Admin", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -777,15 +783,23 @@ async def promote_admin(
         user = await resolve_entity(user_id, cl)
         if isinstance(chat, types.Chat):
             # Basic groups have a single admin level: there are no per-right settings.
-            await cl(
-                functions.messages.EditChatAdminRequest(
-                    chat_id=chat.id, user_id=utils.get_input_user(user), is_admin=True
+            try:
+                await cl(
+                    functions.messages.EditChatAdminRequest(
+                        chat_id=chat.id, user_id=utils.get_input_user(user), is_admin=True
+                    )
                 )
-            )
-            return (
-                f"Successfully promoted user {user_id} to admin in {sanitize_name(chat.title)} "
-                "(a basic group has one admin level, so rights were not applied)."
-            )
+                message = (
+                    f"Successfully promoted user {user_id} to admin in {sanitize_name(chat.title)}"
+                )
+                return f"{message}. {BASIC_GROUP_ADMIN_NOTE}" if rights else message
+            except telethon.errors.rpcerrorlist.UserNotMutualContactError:
+                return (
+                    "Error: Cannot promote users who are not mutual contacts. "
+                    "Please ensure the user is in your contacts and has added you back."
+                )
+            except Exception as e:
+                return log_and_format_error("promote_admin", e, group_id=group_id, user_id=user_id)
 
         rights = rights or {}
         admin_rights = ChatAdminRights(
@@ -848,12 +862,24 @@ async def demote_admin(
         chat = await resolve_entity(group_id, cl)
         user = await resolve_entity(user_id, cl)
         if isinstance(chat, types.Chat):
-            await cl(
-                functions.messages.EditChatAdminRequest(
-                    chat_id=chat.id, user_id=utils.get_input_user(user), is_admin=False
+            try:
+                await cl(
+                    functions.messages.EditChatAdminRequest(
+                        chat_id=chat.id, user_id=utils.get_input_user(user), is_admin=False
+                    )
                 )
-            )
-            return f"Successfully demoted user {user_id} from admin in {sanitize_name(chat.title)}"
+                return (
+                    f"Successfully demoted user {user_id} from admin in "
+                    f"{sanitize_name(chat.title)}"
+                )
+            except telethon.errors.rpcerrorlist.UserNotMutualContactError:
+                return (
+                    "Error: Cannot modify admin status of users who are not mutual "
+                    "contacts. Please ensure the user is in your contacts and has "
+                    "added you back."
+                )
+            except Exception as e:
+                return log_and_format_error("demote_admin", e, group_id=group_id, user_id=user_id)
 
         # Create empty admin rights (regular user)
         admin_rights = ChatAdminRights(
