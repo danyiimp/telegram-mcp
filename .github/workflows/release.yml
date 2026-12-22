@@ -52,7 +52,7 @@ jobs:
 
   release:
     needs: [merged-pr, tests, lint, docker]
-    if: needs.merged-pr.outputs.number != ''
+    if: github.event.repository.fork == false && needs.merged-pr.outputs.number != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
