@@ -149,6 +149,20 @@ def parse_large_id(value: Union[int, str]) -> int:
     return int(str(value).strip().strip("\"'"))
 
 
+def stringify_large_ints(data: Any) -> Any:
+    """Copy a raw Telegram dump with every integer of 2^53 or more as a string.
+
+    For to_dict() output, where the 64-bit fields are not picked one by one.
+    """
+    if isinstance(data, dict):
+        return {key: stringify_large_ints(value) for key, value in data.items()}
+    if isinstance(data, list):
+        return [stringify_large_ints(value) for value in data]
+    if isinstance(data, int) and abs(data) >= 2**53:
+        return str(data)
+    return data
+
+
 def get_marked_id(entity: Any) -> int:
     """Return a Telethon-compatible marked ID for an entity."""
     if isinstance(entity, (Channel, ChannelForbidden)):
@@ -1912,6 +1926,18 @@ def read_status_policy_error(chat_id: int) -> Optional[str]:
     return None
 
 
+def _entity_usernames(entity: Any) -> set[str]:
+    """Every username of a chat, lowercase and without "@".
+
+    A chat with a collectible username has them all in ``usernames`` and leaves
+    ``username`` empty (https://core.telegram.org/api/fragment). An inactive one
+    counts too: it stays assigned to this chat, so it cannot name another.
+    """
+    names = [getattr(entity, "username", None)]
+    names += [getattr(item, "username", None) for item in getattr(entity, "usernames", None) or []]
+    return {str(name).lstrip("@").lower() for name in names if name}
+
+
 def is_chat_blocked(chat_identifier: Any, entity: Any = None) -> bool:
     blocked = get_blocked_chat_ids()
     if not blocked:
@@ -1931,8 +1957,7 @@ def is_chat_blocked(chat_identifier: Any, entity: Any = None) -> bool:
                     return True
             except Exception:
                 pass
-        username = getattr(entity, "username", None)
-        if username and str(username).lstrip("@").lower() in blocked:
+        if not blocked.isdisjoint(_entity_usernames(entity)):
             return True
     return False
 
@@ -2420,19 +2445,15 @@ def format_entity(entity) -> Dict[str, Any]:
 
     if hasattr(entity, "title"):
         result["name"] = sanitize_name(entity.title)
-        result["type"] = "group" if isinstance(entity, Chat) else "channel"
-        if getattr(entity, "username", None):
-            result["username"] = entity.username
+        # Supergroups are Channel objects too, so the class alone does not tell them apart.
+        result["type"] = get_entity_filter_type(entity) or "channel"
+        if username := public_username(entity):
+            result["username"] = username
     elif hasattr(entity, "first_name"):
-        name_parts = []
-        if entity.first_name:
-            name_parts.append(entity.first_name)
-        if hasattr(entity, "last_name") and entity.last_name:
-            name_parts.append(entity.last_name)
-        result["name"] = sanitize_name(" ".join(name_parts))
+        result["name"] = sanitize_name(person_name(entity))
         result["type"] = "user"
-        if hasattr(entity, "username") and entity.username:
-            result["username"] = entity.username
+        if username := public_username(entity):
+            result["username"] = username
         if hasattr(entity, "phone") and entity.phone:
             result["phone"] = entity.phone
 
@@ -3409,6 +3430,21 @@ def person_name(entity) -> str:
     return name
 
 
+def public_username(entity) -> Optional[str]:
+    """The username to show for a user or chat, and to build its t.me links with.
+
+    With a collectible username Telegram leaves ``username`` empty and lists every
+    name in ``usernames``, the main one first (https://core.telegram.org/api/fragment).
+    """
+    username = getattr(entity, "username", None)
+    if username:
+        return username
+    for item in getattr(entity, "usernames", None) or ():
+        if getattr(item, "active", False):
+            return item.username
+    return None
+
+
 def get_sender_name(message) -> str:
     """Helper function to get sender name from a message.
 
@@ -3432,7 +3468,7 @@ def get_sender_name(message) -> str:
 def get_sender_username(message) -> Optional[str]:
     """Public @username of the message sender, if any (sanitized)."""
     sender = getattr(message, "sender", None)
-    username = getattr(sender, "username", None) if sender else None
+    username = public_username(sender)
     return sanitize_name(username) if username else None
 
 
