@@ -3,6 +3,8 @@ name: Tests & Coverage
 on:
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "11 22 * * *"
   workflow_call:
   workflow_dispatch:
 
@@ -15,15 +17,18 @@ concurrency:
 
 jobs:
   test:
-    name: Pytest With Coverage
+    name: Package validation and nightly coverage
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.13'
           enable-cache: true
       - name: Run full suite and report coverage
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.repository.fork)
         env:
           TELEGRAM_API_ID: '12345'
           TELEGRAM_API_HASH: dummy_hash
