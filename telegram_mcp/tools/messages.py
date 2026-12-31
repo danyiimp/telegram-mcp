@@ -835,12 +835,16 @@ async def get_messages(
             missing = [message_id for message_id in wanted if message_id not in by_id]
             messages = [by_id[message_id] for message_id in wanted if message_id in by_id]
         else:
-            messages = await cl.get_messages(
-                entity,
-                limit=page_size,
-                add_offset=(page - 1) * page_size,
-                **topic_thread_kwargs(entity, effective),
-            )
+            thread = topic_thread_kwargs(entity, effective)
+            skip = (page - 1) * page_size
+            start = {"add_offset": skip}
+            if skip and page_size > 100:
+                # Telethon reads more than 100 messages in several requests and repeats
+                # add_offset in each, so start after the ID of the last skipped message.
+                previous = await cl.get_messages(entity, limit=1, add_offset=skip - 1, **thread)
+                if previous:
+                    start = {"offset_id": previous[0].id}
+            messages = await cl.get_messages(entity, limit=page_size, **start, **thread)
             messages = keep_allowed_topics(messages, effective)
         if not messages:
             if missing:
@@ -1209,7 +1213,7 @@ async def send_message(
             parse_mode unset. Combines with format_date.
         parse_mode: Optional formatting mode. Use 'html' for HTML tags (<b>, <i>, <code>, <pre>,
             <a href="...">), 'md' or 'markdown' for Markdown (**bold**, __italic__, `code`,
-            ```pre```), or omit for plain text. Use 'rich'/'rich_markdown' for full
+            ```pre```), or omit (or 'plain') for plain text. Use 'rich'/'rich_markdown' for full
             server-side Markdown (tables, #headings, $formulas$, footnotes, collapsible
             sections) or 'rich_html' for full HTML — rich modes REQUIRE Telegram Premium
             on the account: without it nothing is sent and a structured
@@ -1255,7 +1259,11 @@ async def send_message(
             )
             return _sent_result(_first_sent_message_id(result))
         sent = await cl.send_message(
-            entity, message, parse_mode=parse_mode, reply_to=reply_to, silent=silent
+            entity,
+            message,
+            parse_mode=classic_parse_mode(parse_mode),
+            reply_to=reply_to,
+            silent=silent,
         )
         return _sent_result(sent)
     except Exception as e:
@@ -1354,7 +1362,7 @@ async def send_scheduled_message(
         if parse_mode is not None:
             # Omitted parse_mode keeps Telethon's client default (Markdown) for
             # backward compatibility; 'plain' maps to None, which disables parsing.
-            kwargs["parse_mode"] = None if parse_mode.lower() == "plain" else parse_mode
+            kwargs["parse_mode"] = classic_parse_mode(parse_mode)
         result = await cl.send_message(entity, message, **kwargs)
         message_id = getattr(result, "id", None)
         return f"Scheduled message {message_id} for {dt.isoformat()} in chat {chat_id}."
@@ -1416,9 +1424,8 @@ async def get_scheduled_messages(chat_id: Union[int, str], account: Optional[str
             return f"No scheduled messages in chat {chat_id}."
         lines = [f"Scheduled messages in chat {chat_id} ({len(messages)}):"]
         for msg in messages:
-            preview = sanitize_user_content(getattr(msg, "message", ""), max_length=100).replace(
-                "\n", "\\n"
-            )
+            text = getattr(msg, "message", "") or rich_message_text(msg)
+            preview = sanitize_user_content(text, max_length=100).replace("\n", "\\n")
             date_iso = msg.date.isoformat() if getattr(msg, "date", None) else "unknown"
             line = f"ID: {msg.id} | Scheduled: {date_iso} | Text: {preview}"
             media_label = get_media_label(msg)
@@ -3177,7 +3184,8 @@ async def edit_message(
             is not in the text is an error. Plain-text messages only — leave
             parse_mode unset. Combines with format_date.
         parse_mode: Optional formatting mode — same values as send_message: 'md'/'markdown',
-            'html', or 'rich'/'rich_markdown'/'rich_html' for full server-side formatting
+            'html', 'plain' to keep the text as written, or
+            'rich'/'rich_markdown'/'rich_html' for full server-side formatting
             (tables, headings, formulas; REQUIRES Telegram Premium — without it nothing is
             changed and a structured telegram_premium_required result is returned).
             Omitting it keeps the previous behavior of this tool: Telethon's client
@@ -3208,7 +3216,7 @@ async def edit_message(
         # None as "disable parsing", while omitting the argument uses its default
         # parser. Passing None unconditionally would turn previously formatted
         # edits into literal text.
-        extra = {"parse_mode": parse_mode} if parse_mode is not None else {}
+        extra = {"parse_mode": classic_parse_mode(parse_mode)} if parse_mode is not None else {}
         await cl.edit_message(entity, message_id, new_text, **extra)
         return f"Message {message_id} edited."
     except telethon.errors.MessageNotModifiedError:
@@ -3262,14 +3270,21 @@ async def delete_message(
                 message_ids=[message_id],
             )
             return f"Message {message_id} is not in chat {chat_id}; nothing was deleted."
-        await cl.delete_messages(entity, message_id)
+        affected = await cl.delete_messages(entity, message_id)
+        # An ID with no message behind it raises nothing: Telegram answers pts_count=0.
+        deleted = any(part.pts_count for part in affected)
         record_audit_event(
             tool="delete_message",
             chat_id=chat_id,
-            outcome="deleted",
+            outcome="deleted" if deleted else "nothing deleted",
             account=account,
             message_ids=[message_id],
         )
+        if not deleted:
+            return (
+                f"Telegram deleted nothing for message {message_id} in chat {chat_id}: "
+                "it may not exist there or be deleted already."
+            )
         return f"Message {message_id} deleted."
     except Exception as e:
         record_audit_event(
@@ -3587,6 +3602,8 @@ async def pin_message(
         notify: Notify chat members about the pin. Default False pins silently.
     """
     try:
+        if message_id <= 0:
+            return "Error: message_id must be a positive integer. Nothing was changed."
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
         await cl.pin_message(entity, message_id, notify=notify)
@@ -3610,12 +3627,20 @@ async def unpin_message(
     Unpin a message in a chat.
     """
     try:
+        if message_id <= 0:
+            return "Error: message_id must be a positive integer. Nothing was changed."
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
         await cl.unpin_message(entity, message_id)
         return f"Message {message_id} unpinned in chat {chat_id}."
     except Exception as e:
         return log_and_format_error("unpin_message", e, chat_id=chat_id, message_id=message_id)
+
+
+# Telegram unpins a long list in batches: a positive offset in the
+# AffectedHistory result means the same request has to be sent again. The cap
+# bounds one call, also when the local rate budget is off.
+_UNPIN_ALL_MAX_BATCHES = 10
 
 
 @mcp.tool(
@@ -3633,19 +3658,48 @@ async def unpin_all_messages(chat_id: Union[int, str], account: Optional[str] = 
     """
     Unpin all pinned messages in a chat.
 
+    Telegram unpins a long list in batches, one request each. One call sends at
+    most 10 requests, and each takes a slot of the local rate budget for sending.
+    If the result says "partly unpinned", call the tool again, after the wait it
+    names if it names one.
+
     Args:
         chat_id: Chat ID or username.
     """
+    batches = wait = 0
     try:
         cl = get_client(account)
         await ensure_connected(cl)
         entity = await resolve_entity(chat_id, cl)
-        await cl(functions.messages.UnpinAllMessagesRequest(peer=entity))
-        return f"All messages unpinned in chat {chat_id}."
+        while batches < _UNPIN_ALL_MAX_BATCHES:
+            # The tool call itself reserved the slot of the first request.
+            if batches:
+                wait = try_floodgate_budget_admission(_CURRENT_ACCOUNT.get(), "send")
+                if wait:
+                    break
+            result = await cl(functions.messages.UnpinAllMessagesRequest(peer=entity))
+            batches += 1
+            offset = getattr(result, "offset", 0)
+            if offset <= 0:
+                return f"All messages unpinned in chat {chat_id}."
+        reply = (
+            f"Chat {chat_id} is only partly unpinned: "
+            f"{batches} request{'s' if batches > 1 else ''} done, "
+            "more messages are still pinned."
+        )
+        if wait:
+            return reply + " " + _floodgate_rate_limited_message("unpin_all_messages", wait)
+        return reply + " Call unpin_all_messages again to continue."
     except telethon.errors.rpcerrorlist.ChatAdminRequiredError:
-        return "Cannot unpin messages: admin privileges are required."
+        reply = "Cannot unpin messages: admin privileges are required."
     except Exception as e:
-        return log_and_format_error("unpin_all_messages", e, chat_id=chat_id)
+        reply = log_and_format_error("unpin_all_messages", e, chat_id=chat_id)
+    if batches:
+        reply += (
+            f" Chat {chat_id} is only partly unpinned: "
+            f"{batches} request{'s' if batches > 1 else ''} done before this."
+        )
+    return reply
 
 
 # Telegram drops a typing indicator after ~5s, so anything longer has to be refreshed. The cap
@@ -3922,6 +3976,8 @@ async def get_read_status(
         message_id: The message ID to check.
     """
     try:
+        if message_id <= 0:
+            return "Error: message_id must be a positive integer."
         cl = get_client(account)
         await ensure_connected(cl)
         entity = await resolve_entity(chat_id, cl)
@@ -4007,12 +4063,15 @@ async def reply_to_message(
             is not in the text is an error. Plain-text messages only — leave
             parse_mode unset. Combines with format_date.
         parse_mode: Optional formatting mode — same values as send_message: 'md'/'markdown',
-            'html', or 'rich'/'rich_markdown'/'rich_html' for full server-side formatting
+            'html', 'plain' to send the text as written, or
+            'rich'/'rich_markdown'/'rich_html' for full server-side formatting
             (tables, headings, formulas; REQUIRES Telegram Premium — without it nothing is
             sent and a structured telegram_premium_required result is returned).
         silent: Send without a notification sound (default False).
     """
     try:
+        if message_id <= 0:
+            return "Error: message_id must be a positive integer. Nothing was sent."
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
         conflict = _plain_text_conflict(parse_mode, format_date, custom_emojis)
@@ -4040,7 +4099,11 @@ async def reply_to_message(
             )
             return f"Replied to message {message_id} in chat {chat_id}."
         await cl.send_message(
-            entity, text, reply_to=message_id, parse_mode=parse_mode, silent=silent
+            entity,
+            text,
+            reply_to=message_id,
+            parse_mode=classic_parse_mode(parse_mode),
+            silent=silent,
         )
         return f"Replied to message {message_id} in chat {chat_id}."
     except Exception as e:
@@ -5166,6 +5229,8 @@ async def get_message_reactions(
         limit: Maximum number of users to return per reaction (default: 50)
     """
     try:
+        if message_id <= 0:
+            return "Error: message_id must be a positive integer."
         cl = get_client(account)
         from telethon.tl.types import ReactionEmoji, ReactionCustomEmoji
 

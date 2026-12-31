@@ -6,6 +6,7 @@ import sys
 import json
 import time
 import asyncio
+import contextvars
 import logging
 import math
 import unicodedata
@@ -1493,7 +1494,11 @@ async def _force_reconnect(cl: TelegramClient):
     except Exception:
         pass
     try:
-        await asyncio.wait_for(cl.connect(), timeout=_RECONNECT_TIMEOUT)
+        # connect() starts Telethon's update loop. Started in the context of a tool call, it
+        # would keep that call's state for later updates, such as an action tool's exemption
+        # from the blocklist.
+        connecting = asyncio.create_task(cl.connect(), context=contextvars.Context())
+        await asyncio.wait_for(connecting, timeout=_RECONNECT_TIMEOUT)
     except AuthKeyDuplicatedError as exc:
         # Telegram permanently invalidates an auth key used from two IPs at
         # once, so retrying here can never succeed — surface it instead of
@@ -2007,16 +2012,24 @@ def is_chat_allowed(chat_identifier: Any, entity: Any = None) -> bool:
     return False
 
 
-def check_chat_access(chat_identifier: Any, entity: Any = None) -> Optional[str]:
-    """Return an error message if chat access is restricted, or None if allowed."""
+def check_chat_access(
+    chat_identifier: Any, entity: Any = None, shown_as: Optional[str] = None
+) -> Optional[str]:
+    """Return an error message if chat access is restricted, or None if allowed.
+
+    The message names the chat the way the caller did: by the alias or title an ID was
+    resolved from, or by ``shown_as``. The ID of a restricted chat must not appear in it
+    unless the caller gave that ID.
+    """
+    shown = shown_as or alias_wording(chat_identifier) or chat_identifier
     if _chat_policy_action.get() is None and is_chat_blocked(chat_identifier, entity):
         return (
-            f"Access to chat '{chat_identifier}' is restricted by privacy policy "
+            f"Access to chat '{shown}' is restricted by privacy policy "
             "(TELEGRAM_BLOCKED_CHAT_IDS)."
         )
     if not is_chat_allowed(chat_identifier, entity):
         return (
-            f"Access to chat '{chat_identifier}' is restricted by privacy policy "
+            f"Access to chat '{shown}' is restricted by privacy policy "
             "(TELEGRAM_ALLOWED_CHAT_IDS)."
         )
     return None
@@ -2464,6 +2477,16 @@ def format_entity(entity) -> Dict[str, Any]:
 # formulas, collapsible sections — the June 2026 "Rich Messages" feature).
 # Sending rich messages requires Telegram Premium on the account.
 RICH_PARSE_MODES = {"rich", "rich_md", "rich_markdown", "rich_html"}
+
+
+def classic_parse_mode(parse_mode: Optional[str]) -> Optional[str]:
+    """Return parse_mode as Telethon takes it.
+
+    Telethon has no 'plain' mode and raises for the word; None keeps the text as written.
+    """
+    if parse_mode and parse_mode.lower() == "plain":
+        return None
+    return parse_mode
 
 
 async def account_is_premium(client) -> bool:
@@ -3362,8 +3385,11 @@ async def _resolve(getter: str, identifier: Union[int, str], client, label: str)
         if is_chat_blocked(resolved_id, policy_entity) or is_chat_blocked(identifier):
             redaction = _chat_policy_action.get()
             if redaction is None:
+                # Some tools return this message as it is.
+                shown_as = alias_wording(original) or str(original)
                 raise ChatAccessDeniedError(
-                    check_chat_access(resolved_id, policy_entity) or check_chat_access(identifier)
+                    check_chat_access(resolved_id, policy_entity, shown_as=shown_as)
+                    or check_chat_access(identifier, shown_as=shown_as)
                 )
             redaction[0] = True
         if allowlist_applies:
