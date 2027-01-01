@@ -851,9 +851,9 @@ async def promote_admin(
         cl = get_client(account)
         chat = await resolve_entity(group_id, cl)
         user = await resolve_entity(user_id, cl)
-        if isinstance(chat, types.Chat):
-            # Basic groups have a single admin level: there are no per-right settings.
-            try:
+        try:
+            if isinstance(chat, types.Chat):
+                # Basic groups have a single admin level: there are no per-right settings.
                 await cl(
                     functions.messages.EditChatAdminRequest(
                         chat_id=chat.id, user_id=utils.get_input_user(user), is_admin=True
@@ -863,21 +863,13 @@ async def promote_admin(
                     f"Successfully promoted user {user_id} to admin in {sanitize_name(chat.title)}"
                 )
                 return f"{message}. {BASIC_GROUP_ADMIN_NOTE}" if rights else message
-            except telethon.errors.rpcerrorlist.UserNotMutualContactError:
-                return (
-                    "Error: Cannot promote users who are not mutual contacts. "
-                    "Please ensure the user is in your contacts and has added you back."
-                )
-            except Exception as e:
-                return log_and_format_error("promote_admin", e, group_id=group_id, user_id=user_id)
 
-        rights = rights or {}
-        rights_error = _promotion_rights_error(rights)
-        if rights_error:
-            return rights_error
-        admin_rights = ChatAdminRights(**{**_PROMOTION_RIGHTS, **rights})
+            rights = rights or {}
+            rights_error = _promotion_rights_error(rights)
+            if rights_error:
+                return rights_error
+            admin_rights = ChatAdminRights(**{**_PROMOTION_RIGHTS, **rights})
 
-        try:
             await cl(
                 functions.channels.EditAdminRequest(
                     channel=chat, user_id=user, admin_rights=admin_rights, rank="Admin"
@@ -889,9 +881,6 @@ async def promote_admin(
                 "Error: Cannot promote users who are not mutual contacts. "
                 "Please ensure the user is in your contacts and has added you back."
             )
-        except Exception as e:
-            return log_and_format_error("promote_admin", e, group_id=group_id, user_id=user_id)
-
     except Exception as e:
         return log_and_format_error("promote_admin", e, group_id=group_id, user_id=user_id)
 
